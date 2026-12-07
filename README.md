@@ -1,6 +1,6 @@
 # Wii Full Silicon Suite (`tev-gops-bench`)
 
-> **"The Wii was never weak—it was just used simply."**
+> **"The Wii was never weak - just the developers used it as a texture blender."**
 
 Bare-metal hardware benchmark suite for the **Nintendo Wii** (**IBM Broadway @ 729 MHz** + **ATI Hollywood GX @ 243 MHz**), built with `devkitPPC` and `libogc`. Instead of treating Hollywood's **Texture Environment Unit (TEV)** as a basic fixed-function combiner, this suite saturates all **16 VLIW stages** (parallel **Color ALU + Alpha ALU**), **4× Indirect Texture warp units**, **XF hardware skinning + 8-light T&L**, **1T-SRAM EFB-to-MEM2 DMA**, and **Broadway Paired Singles** directly on real console silicon.
 
