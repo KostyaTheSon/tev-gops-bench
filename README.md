@@ -28,6 +28,6 @@ Bare-metal benchmark suite for **Nintendo Wii** (`IBM Broadway 729 MHz` + `ATI H
 ## Build & Run
 
 ```sh
-make -j\$(nproc)
+make -j$(nproc)
 wiiload tev_gops_bench.dol
 ```
