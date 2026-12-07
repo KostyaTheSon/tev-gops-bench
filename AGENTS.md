@@ -1,26 +1,31 @@
-# AI Agent Manual (`tev-gops-bench`)
+# AGENTS.md — `tev-gops-bench`
 
-## 1. Environment & Shell Detection
-- **Adapt to the User's Environment:** Before outputting terminal commands, check the user's active shell and OS (e.g., via `echo $SHELL`, `uname -s`, or conversation context). Format commands, pipes, and escaping specifically for their shell (`zsh`, `bash`, `fish`, PowerShell, etc.).
-- **In-Place Edits Preferred:** Prefer targeted, in-place edits or concise scripts over dumping full file rewrites unless requested.
+Developer and AI agent guidelines for working on `tev-gops-bench` (bare-metal Nintendo Wii / ATI Hollywood TEV & XF hardware benchmark).
 
-## 2. Core Thesis & Hardware Truth
-- **Premise:** *"The Wii was never weak - just the developers used it as a texture blender."*
-- **Target Hardware:** Nintendo Wii (`RVL-CPU-40`: IBM Broadway PowerPC 750CL @ 729 MHz + ATI Hollywood GX @ 243 MHz, 4 pixel pipelines, 16 TEV VLIW stages, 2 MB 1T-SRAM EFB, 1 MB TMEM, 64 MB GDDR3 MEM2).
-- **Do Not Downplay TEV:** TEV is a 16-stage dual-ALU VLIW SIMD combiner (`Color ALU` + `Alpha ALU` running in parallel with zero extra cycle penalty, reaching `122.97 GOPS` / `960.67 MPix/s` effective stage throughput).
+## 1. Build & Environment
 
-## 3. Build, Deploy & Release Rules
-- **Build Root:** Always run `make` from the repository root where `Makefile` resides, never inside `source/`.
-- **Deployment:** Support both network loading via `wiiload tev_gops_bench.dol` and standard SD/USB Homebrew Channel deployment (`apps/tev-gops-bench/boot.dol`), matching whichever method the user prefers.
-- **Release Convention:** Do not use semantic versions (`v1.0`). Releases use build timestamps (`Build of D-M-YYYY HH:MM:SS` with tag `build-D-M-YYYY-HH-MM-SS`).
+* **Toolchain:** `devkitPro` (`devkitPPC` + `libogc`) with `DEVKITPRO` exported.
+* **Clean Build:** Always verify changes compile with zero warnings using `make clean && make -j$(nproc)`.
+* **Host Utilities:** Assume Zsh, Python 3 (`zipfile`), `sed`, `perl`, and `gh` CLI are available; do **not** assume the standalone `zip` binary is installed.
 
-## 4. `libogc` GX Pitfalls (DO NOT VIOLATE)
-- **Never Disable Vertex Channels on Display Lists:** Calling `GX_SetNumChans(0)` + `GX_SetNumTexGens(0)` before `GX_CallDispList(quad_dl, ...)` desyncs the Hollywood Command Processor (CP) and hangs `GX_DrawDone()` forever. Always keep `GX_SetNumChans(1)` and `GX_SetNumTexGens(1)` active when drawing `quad_dl`.
-- **Function Naming:** `libogc` uses `GX_SetIndTexMatrix(...)`, NOT Nintendo SDK's `GX_SetIndTexMtx(...)`.
-- **Clean Measurement Isolation:** Every new test MUST call `updateProgress(...)` beforehand, which executes `GX_DrawDone()` + `VIDEO_WaitVSync()` so VI scanout DMA and leftover FIFO commands never steal 1T-SRAM/MEM2 bandwidth from `t0 = gettime()`.
+## 2. Real-Hardware Accuracy First
 
-## 5. Display & Markdown Rules
-- **Pixel Units:** Always label pixel rates as `MPix/s` or `GPix/s` (never `MP/s`).
-- **No Leading `0.xx` in `GPix/s`:** If a `GPix/s` score is `< 1.0`, multiply by `1000.0` and format as `MPix/s` (e.g., `960.67 MPix/s`, never `0.96 GPix/s`).
-- **Screen Fit (`640x480` Console):** Keep console output between rows `2` and `22` (`4 + i` spacing) so all tests and the exit prompt fit on a single screen without scrolling.
-- **Keep Markdown Minimal:** `README.md` must stay concise, direct, and free of bloat.
+* **Never Benchmark in Dolphin:** Dolphin's JIT and instant GPU execution produce meaningless throughput numbers. All GOPS, GFLOPS, MPoly/s, and GB/s metrics must come from real Wii hardware (`RVL-CPU-40` / 65nm Hollywood @ 243 MHz, Broadway @ 729 MHz).
+* **No Fake Workloads:** Every benchmark pass must execute genuine, non-trivial ALU, texture, XF, or DMA operations verified against EFB readbacks (`GX_PeekARGB` / `GX_CopyTex`) so Hollywood cannot optimize out dead stages.
+
+## 3. Hollywood GX & TEV Hardware Rules
+
+* **Never Read Uninitialized `PREV`:** Real Hollywood silicon does **not** reset `GX_TEVPREV` between pixels (unlike Dolphin). Stage 0 must always initialize from a constant or register (`GX_CC_ZERO`, `GX_CC_HALF`, `GX_CC_C0`, or texture/konst).
+* **Channel Control (`GX_SetNumChans`):** `GX_SetNumChans(0)` is safe for pure `GX_VA_POS` + `GX_VA_TEX0` geometry passes that do **not** emit `GX_VA_CLR0` or sample `GX_COLOR0A0`. Whenever vertex color attributes or color channels are active, set `GX_SetNumChans(1)` so the XF-to-PE interface never mismatches expected color words and hangs the Command Processor (CP).
+* **Disable EFB Dithering for Exact Math:** Call `GX_SetDither(GX_FALSE)` during integer/carry-propagation TEV tests to prevent ±1 LSB rounding noise on RGB8 EFB outputs.
+* **Cache Coherency:** Always pair `GX_CopyTex` readbacks with `GX_PixModeSync()`, `GX_DrawDone()`, and `DCInvalidateRange()` before Broadway reads destination buffers.
+
+## 4. Release Packaging (`build-D-M-YYYY-HH-MM-SS`)
+
+* Build fresh `.dol` and `.elf` binaries with `make clean && make -j$(nproc)`.
+* Generate the timestamped tag with no leading zeros on day or month:
+  ```zsh
+  TAG="build-\$(date +'%-d-%-m-%Y-%H-%M-%S')"
+  ```
+* Update `<release_date>` inside `hbc/apps/tev_gops_bench/meta.xml` (`YYYYMMDDHHMMSS`), copy `tev_gops_bench.dol` to `hbc/apps/tev_gops_bench/boot.dol`, and archive `hbc/apps` using Python's `zipfile` module (`tev_gops_bench_hbc.zip`).
+* Publish all three release assets (`tev_gops_bench.dol`, `tev_gops_bench.elf`, and `tev_gops_bench_hbc.zip`) via `gh release create "$TAG"`.
