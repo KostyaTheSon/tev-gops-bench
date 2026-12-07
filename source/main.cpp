@@ -89,9 +89,9 @@ static void buildDisplayLists() {
     DCFlushRange(raw_tnl_dl, raw_tnl_dl_sz);
 }
 
-static BenchResult runTevProbe(const char* label, bool dual_tex, bool efb_blend, double ops_per_stage) {
+static BenchResult runTevProbe(const char* label, bool use_tex, bool use_alpha, bool dual_tex, bool efb_blend, double ops_per_stage) {
     GX_SetPixelFmt(GX_PF_RGB565_Z16, GX_ZC_LINEAR);
-    GX_SetNumChans(0);
+    GX_SetNumChans(1);
     GX_SetNumTexGens(dual_tex ? 2 : 1);
     GX_SetTexCoordGen(GX_TEXCOORD0, GX_TG_MTX2x4, GX_TG_TEX0, GX_IDENTITY);
     if (dual_tex) GX_SetTexCoordGen(GX_TEXCOORD1, GX_TG_MTX2x4, GX_TG_TEX0, GX_IDENTITY);
@@ -110,14 +110,26 @@ static BenchResult runTevProbe(const char* label, bool dual_tex, bool efb_blend,
         GX_SetTevSwapMode(s, GX_TEV_SWAP0, GX_TEV_SWAP1);
         GX_SetTevKColorSel(s, GX_TEV_KCSEL_K0 + (s & 1));
         GX_SetTevKAlphaSel(s, GX_TEV_KASEL_K0_A + (s & 1));
-        bool t1 = dual_tex && (s & 1);
-        GX_SetTevOrder(s, t1 ? GX_TEXCOORD1 : GX_TEXCOORD0, t1 ? GX_TEXMAP1 : GX_TEXMAP0, GX_COLORNULL);
+        bool t1 = use_tex && dual_tex && (s & 1);
+        GX_SetTevOrder(s, !use_tex ? GX_TEXCOORDNULL : (t1 ? GX_TEXCOORD1 : GX_TEXCOORD0),
+                         !use_tex ? GX_TEXMAP_NULL  : (t1 ? GX_TEXMAP1   : GX_TEXMAP0), GX_COLORNULL);
         u8 dst = (s & 1) ? GX_TEVREG0 : GX_TEVPREV;
-        u8 rc = (s == 0) ? GX_CC_TEXA : GX_CC_A0;
-        GX_SetTevColorIn(s, GX_CC_CPREV, GX_CC_KONST, rc, GX_CC_TEXC);
+        if (use_tex) {
+            u8 rc = (s == 0) ? GX_CC_TEXA : GX_CC_A0;
+            GX_SetTevColorIn(s, GX_CC_CPREV, GX_CC_KONST, rc, GX_CC_TEXC);
+        } else {
+            u8 rc = (s == 0) ? GX_CC_KONST : GX_CC_A0;
+            GX_SetTevColorIn(s, GX_CC_CPREV, GX_CC_KONST, rc, GX_CC_C0);
+        }
         GX_SetTevColorOp(s, GX_TEV_ADD, GX_TB_SUBHALF, GX_CS_SCALE_2, GX_TRUE, dst);
-        GX_SetTevAlphaIn(s, GX_CA_APREV, GX_CA_KONST, GX_CA_TEXA, GX_CA_A0);
-        GX_SetTevAlphaOp(s, GX_TEV_ADD, GX_TB_SUBHALF, GX_CS_SCALE_2, GX_TRUE, dst);
+        if (use_alpha) {
+            u8 ra = use_tex ? GX_CA_TEXA : GX_CA_KONST;
+            GX_SetTevAlphaIn(s, GX_CA_APREV, GX_CA_KONST, ra, GX_CA_A0);
+            GX_SetTevAlphaOp(s, GX_TEV_ADD, GX_TB_SUBHALF, GX_CS_SCALE_2, GX_TRUE, dst);
+        } else {
+            GX_SetTevAlphaIn(s, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO);
+            GX_SetTevAlphaOp(s, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_FALSE, GX_TEVPREV);
+        }
     }
 
     GX_DrawDone(); u64 t0 = gettime();
@@ -410,36 +422,6 @@ static BenchResult benchNonRawGPixels() {
     return { "15. Non-Raw Shaded MPix", sec * 1000.0, (px / sec) / 1e6, "MPix/s", r12_eff < 1.0 ? r12_eff * 1000.0 : r12_eff, r12_eff < 1.0 ? "MPix/s" : "GPix/s" };
 }
 
-// 13. Full Dual-ALU Saturation (16-Stage Color ALU + Alpha ALU Parallel VLIW)
-static BenchResult benchFullAluSaturation() {
-    GX_SetPixelFmt(GX_PF_RGB565_Z16, GX_ZC_LINEAR);
-    GX_SetNumChans(1);
-    GX_SetNumTexGens(1);
-    GX_SetTexCoordGen(GX_TEXCOORD0, GX_TG_MTX2x4, GX_TG_TEX0, GX_IDENTITY);
-    GX_SetNumIndStages(0);
-    GX_SetNumTevStages(16);
-    for (u8 s = 0; s < 16; s++) {
-        GX_SetTevDirect(s);
-        GX_SetTevOrder(s, GX_TEXCOORD0, GX_TEXMAP0, GX_COLOR0A0);
-        GX_SetTevSwapMode(s, GX_TEV_SWAP0, GX_TEV_SWAP0);
-        GX_SetTevColorIn(s, GX_CC_CPREV, GX_CC_KONST, GX_CC_TEXA, GX_CC_C0);
-        GX_SetTevColorOp(s, GX_TEV_ADD, GX_TB_SUBHALF, GX_CS_SCALE_2, GX_TRUE, GX_TEVPREV);
-        GX_SetTevAlphaIn(s, GX_CA_APREV, GX_CA_KONST, GX_CA_TEXA, GX_CA_A0);
-        GX_SetTevAlphaOp(s, GX_TEV_ADD, GX_TB_SUBHALF, GX_CS_SCALE_2, GX_TRUE, GX_TEVPREV);
-    }
-    GX_SetZMode(GX_DISABLE, GX_ALWAYS, GX_FALSE);
-    GX_SetBlendMode(GX_BM_NONE, GX_BL_ONE, GX_BL_ZERO, GX_LO_NOOP);
-
-    GX_DrawDone(); u64 t0 = gettime();
-    GX_CallDispList(quad_dl, quad_dl_sz);
-    GX_DrawDone(); u64 t1 = gettime();
-    GX_SetPixelFmt(GX_PF_RGB8_Z24, GX_ZC_LINEAR);
-
-    double sec = (double)ticks_to_nanosecs(t1 - t0) * 1e-9;
-    double px = (double)PIXELS_PER_PASS * BATCH_PASSES;
-    return { "16. Full Dual-ALU Saturate", sec * 1000.0, (px / sec) / 1e6, "MPix/s", (px * 16.0 * 128.0 / sec) / 1e9, "GOPS" };
-}
-
 int main() {
     VIDEO_Init(); WPAD_Init(); PAD_Init();
     rmode = VIDEO_GetPreferredMode(nullptr);
@@ -475,14 +457,14 @@ int main() {
     GX_ClearVtxDesc(); GX_SetVtxDesc(GX_VA_POS, GX_DIRECT); GX_SetVtxDesc(GX_VA_TEX0, GX_DIRECT);
 
     BenchResult r[16];
-    updateProgress(0, 16, "Running 1. TEV Pure ALU (32/st)...");
-    r[0] = runTevProbe("1. TEV Pure ALU (32/st)",   false, false, 32.0);
-    updateProgress(1, 16, "Running 2. TEV Full Pipe (64/st)...");
-    r[1] = runTevProbe("2. TEV Full Pipe (64/st)",  false, false, 64.0);
+    updateProgress(0, 16, "Running 1. TEV Pure ALU (No Tex)...");
+    r[0] = runTevProbe("1. TEV Pure ALU (No Tex)",   false, false, false, false, 32.0);
+    updateProgress(1, 16, "Running 2. TEV Color-Only ALU...");
+    r[1] = runTevProbe("2. TEV Color-Only ALU",      true,  false, false, false, 64.0);
     updateProgress(2, 16, "Running 3. Dual-Tex TMEM (2x IA8)...");
-    r[2] = runTevProbe("3. Dual-Tex TMEM (2x IA8)", true,  false, 64.0);
+    r[2] = runTevProbe("3. Dual-Tex TMEM (2x IA8)",  true,  false, true,  false, 64.0);
     updateProgress(3, 16, "Running 4. EFB Alpha-Blend RMW...");
-    r[3] = runTevProbe("4. EFB Alpha-Blend RMW",    false, true,  64.0);
+    r[3] = runTevProbe("4. EFB Alpha-Blend RMW",     true,  false, false, true,  64.0);
     updateProgress(4, 16, "Running 5. XF Raw Strip Peak...");
     r[4] = benchXfStage(0);
     updateProgress(5, 16, "Running 6. XF Skin + 8 HW Lights...");
@@ -502,12 +484,12 @@ int main() {
     updateProgress(12, 16, "Running 13. EFB->MEM2 Copy DMA...");
     r[12] = benchEfbCopyBandwidth();
     updateProgress(13, 16, "Running 14. 16-Stage Fillrate...");
-    r[13] = runTevProbe("14. 16-Stage Fillrate",     false, false, 1.0);
+    r[13] = runTevProbe("14. 16-Stage Fillrate",     false, false, false, false, 1.0);
     if (r[13].gops < 1.0) { r[13].gops *= 1000.0; r[13].unit = "MPix/s"; } else { r[13].unit = "GPix/s"; }
     updateProgress(14, 16, "Running 15. Non-Raw Shaded MPix...");
     r[14] = benchNonRawGPixels();
     updateProgress(15, 16, "Running 16. Full Dual-ALU Saturate...");
-    r[15] = benchFullAluSaturation();
+    r[15] = runTevProbe("16. Full Dual-ALU Saturate", true,  true,  false, false, 128.0);
     updateProgress(16, 16, "Done! Rendering results...");
     printf("\x1b[2J\x1b[1;1H");
 
