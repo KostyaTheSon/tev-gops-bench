@@ -28,6 +28,9 @@ static void buildDisplayLists() {
     u32 q_sz = 128 * 1024;
     quad_dl = memalign(32, q_sz);
     DCInvalidateRange(quad_dl, q_sz);
+    GX_ClearVtxDesc();
+    GX_SetVtxDesc(GX_VA_POS, GX_DIRECT);
+    GX_SetVtxDesc(GX_VA_TEX0, GX_DIRECT);
     GX_BeginDispList(quad_dl, q_sz);
     for (int p = 0; p < BATCH_PASSES; p++) {
         GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
@@ -38,11 +41,17 @@ static void buildDisplayLists() {
         GX_End();
     }
     quad_dl_sz = GX_EndDispList();
+    DCFlushRange(quad_dl, quad_dl_sz);
 
     // Full XF saturation: Per-vertex Matrix Index + S16 Pos + S16 NBT (Normal/Binormal/Tangent) + S16 UV
     u32 t_sz = 2 * 1024 * 1024;
     tnl_dl = memalign(32, t_sz);
     DCInvalidateRange(tnl_dl, t_sz);
+    GX_ClearVtxDesc();
+    GX_SetVtxDesc(GX_VA_PTNMTXIDX, GX_DIRECT);
+    GX_SetVtxDesc(GX_VA_POS, GX_DIRECT);
+    GX_SetVtxDesc(GX_VA_NBT, GX_DIRECT);
+    GX_SetVtxDesc(GX_VA_TEX0, GX_DIRECT);
     GX_BeginDispList(tnl_dl, t_sz);
     GX_Begin(GX_TRIANGLESTRIP, GX_VTXFMT1, VTX_PER_BATCH);
     for (u32 v = 0; v < VTX_PER_BATCH; v++) {
@@ -58,6 +67,7 @@ static void buildDisplayLists() {
     }
     GX_End();
     tnl_dl_sz = GX_EndDispList();
+    DCFlushRange(tnl_dl, tnl_dl_sz);
 }
 
 static BenchResult runTevProbe(const char* label, bool dual_tex, bool efb_blend, double ops_per_stage) {
@@ -73,7 +83,7 @@ static BenchResult runTevProbe(const char* label, bool dual_tex, bool efb_blend,
     GX_SetCullMode(GX_CULL_NONE);
 
     GX_SetTevSwapModeTable(GX_TEV_SWAP1, GX_CH_BLUE, GX_CH_RED, GX_CH_GREEN, GX_CH_ALPHA);
-    GX_SetTevKColor(0, { 0x13, 0x27, 0x3B, 0x1F });
+    GX_SetTevKColor(0, { 0x80, 0x40, 0xC0, 0x60 });
     GX_SetTevKColor(1, { 0x29, 0x11, 0x05, 0x35 });
 
     for (u8 s = 0; s < 16; s++) {
@@ -176,7 +186,7 @@ static BenchResult benchBroadwayPeakPS() {
         "ps_madd 12,1,2,12; ps_madd 13,4,5,13; ps_madd 14,7,8,14; ps_madd 15,10,11,15;"
         "ps_madd 0,1,2,0; ps_madd 3,4,5,3; ps_madd 6,7,8,6; ps_madd 9,10,11,9;"
         "ps_madd 12,1,2,12; ps_madd 13,4,5,13; ps_madd 14,7,8,14; ps_madd 15,10,11,15;"
-        "bdnz 1b" ::: "ctr","r3","fr0","fr3","fr6","fr9","fr12","fr13","fr14","fr15"
+        "bdnz 1b" : : : "ctr", "r3", "fr0", "fr1", "fr2", "fr3", "fr4", "fr5", "fr6", "fr7", "fr8", "fr9", "fr10", "fr11", "fr12", "fr13", "fr14", "fr15"
     );
     u64 t1 = gettime();
     double sec = (double)ticks_to_nanosecs(t1 - t0) * 1e-9;
@@ -256,14 +266,13 @@ static BenchResult benchEfbCopyBandwidth() {
 
     double sec = (double)ticks_to_nanosecs(t1 - t0) * 1e-9;
     double bytes = (double)copy_sz * 64.0;
-    return { "10. EFB->MEM2 Copy DMA", sec * 1000.0, (bytes / sec) / (1024.0 * 1024.0), "MB/s", (bytes / sec) / 1e9, "GB/s" };
+    return { "10. EFB->MEM2 Copy DMA", sec * 1000.0, (bytes / sec) / (1024.0 * 1024.0), "MiB/s", (bytes / sec) / 1e9, "GB/s" };
 }
 
 static void updateProgress(int step, int total, const char* label) {
     GX_DrawDone();
     VIDEO_SetNextFramebuffer(xfb);
-    VIDEO_Flush();
-    VIDEO_WaitVSync();
+    
 
     int width = 30;
     int filled = (step * width) / total;
@@ -284,7 +293,8 @@ static void updateProgress(int step, int total, const char* label) {
 static BenchResult benchNonRawGPixels() {
     GX_SetPixelFmt(GX_PF_RGB8_Z24, GX_ZC_LINEAR);
     GX_SetNumChans(1);
-    GX_SetChanCtrl(GX_COLOR0A0, GX_ENABLE, GX_SRC_REG, GX_SRC_VTX, GX_LIGHT0, GX_DF_CLAMP, GX_AF_NONE);
+    GX_SetChanCtrl(GX_COLOR0A0, GX_ENABLE, GX_SRC_REG, GX_SRC_REG, GX_LIGHT0, GX_DF_CLAMP, GX_AF_NONE);
+    GX_SetChanMatColor(GX_COLOR0A0, (GXColor){ 0xC0, 0x80, 0xFF, 0x80 });
     GX_SetNumTexGens(1);
     GX_SetTexCoordGen(GX_TEXCOORD0, GX_TG_MTX2x4, GX_TG_TEX0, GX_IDENTITY);
     GX_SetNumIndStages(0);
@@ -361,6 +371,7 @@ int main() {
 
     GX_SetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XY, GX_F32, 0);
     GX_SetVtxAttrFmt(GX_VTXFMT0, GX_VA_TEX0, GX_TEX_ST, GX_F32, 0);
+    GX_SetVtxAttrFmt(GX_VTXFMT1, GX_VA_PTNMTXIDX, GX_POS_XYZ, GX_U8, 0);
     GX_SetVtxAttrFmt(GX_VTXFMT1, GX_VA_POS, GX_POS_XYZ, GX_S16, 4);
     GX_SetVtxAttrFmt(GX_VTXFMT1, GX_VA_NBT, GX_NRM_NBT, GX_S16, 14);
     GX_SetVtxAttrFmt(GX_VTXFMT1, GX_VA_TEX0, GX_TEX_ST, GX_S16, 8);
@@ -403,7 +414,7 @@ int main() {
     updateProgress(12, 13, "Running 13. Full Dual-ALU Saturate...");
     r[12] = benchFullAluSaturation();
     updateProgress(13, 13, "Done! Rendering results...");
-    printf("\x1b[2J");
+    printf("\x1b[2J\x1b[1;1H");
 
     VIDEO_SetNextFramebuffer(xfb); VIDEO_Flush(); VIDEO_WaitVSync();
     printf("\x1b[2;2H=== WII FULL SILICON SUITE (TEV + XF T&L + BROADWAY) ===");
