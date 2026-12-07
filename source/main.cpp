@@ -24,6 +24,9 @@ static u32 tnl_dl_sz = 0;
 
 struct BenchResult { const char* name; double ms; double rate; const char* r_unit; double gops; const char* unit; };
 
+static void *raw_tnl_dl = NULL;
+static u32 raw_tnl_dl_sz = 0;
+
 static void buildDisplayLists() {
     u32 q_sz = 128 * 1024;
     quad_dl = memalign(32, q_sz);
@@ -68,6 +71,22 @@ static void buildDisplayLists() {
     GX_End();
     tnl_dl_sz = GX_EndDispList();
     DCFlushRange(tnl_dl, tnl_dl_sz);
+
+    u32 rt_sz = 512 * 1024;
+    raw_tnl_dl = memalign(32, rt_sz);
+    DCInvalidateRange(raw_tnl_dl, rt_sz);
+    GX_ClearVtxDesc();
+    GX_SetVtxDesc(GX_VA_POS, GX_DIRECT);
+    GX_BeginDispList(raw_tnl_dl, rt_sz);
+    GX_Begin(GX_TRIANGLESTRIP, GX_VTXFMT1, VTX_PER_BATCH);
+    for (u32 v = 0; v < VTX_PER_BATCH; v++) {
+        s16 ox = (s16)((v & 1) ? 1 : 0);
+        s16 oy = (s16)((v & 2) ? 1 : 0);
+        GX_Position3s16(160 + ox, 160 + oy, -16);
+    }
+    GX_End();
+    raw_tnl_dl_sz = GX_EndDispList();
+    DCFlushRange(raw_tnl_dl, raw_tnl_dl_sz);
 }
 
 static BenchResult runTevProbe(const char* label, bool dual_tex, bool efb_blend, double ops_per_stage) {
@@ -110,6 +129,76 @@ static BenchResult runTevProbe(const char* label, bool dual_tex, bool efb_blend,
     double px = (double)PIXELS_PER_PASS * BATCH_PASSES;
     return { label, sec * 1000.0, (px / sec) / 1e6, "MPix/s", (px * 16.0 * ops_per_stage / sec) / 1e9, "GOPS" };
 }
+static BenchResult benchXfStage(int mode) {
+    GX_SetPixelFmt(GX_PF_RGB565_Z16, GX_ZC_LINEAR);
+    GX_SetColorUpdate(GX_FALSE);
+    GX_SetZMode(GX_DISABLE, GX_ALWAYS, GX_FALSE);
+    GX_SetNumIndStages(0);
+    GX_SetNumTevStages(1);
+    GX_SetTevDirect(0);
+    GX_SetTevOrder(0, GX_TEXCOORDNULL, GX_TEXMAP_NULL, GX_COLOR0A0);
+    GX_SetTevOp(0, GX_PASSCLR);
+
+    if (mode == 0) {
+        GX_ClearVtxDesc();
+        GX_SetVtxDesc(GX_VA_POS, GX_DIRECT);
+        GX_SetNumChans(1);
+        GX_SetNumTexGens(0);
+        GX_SetChanCtrl(GX_COLOR0A0, GX_FALSE, GX_SRC_REG, GX_SRC_REG, GX_LIGHTNULL, GX_DF_NONE, GX_AF_NONE);
+    } else {
+        GX_ClearVtxDesc();
+        GX_SetVtxDesc(GX_VA_PTNMTXIDX, GX_DIRECT);
+        GX_SetVtxDesc(GX_VA_POS, GX_DIRECT);
+        GX_SetVtxDesc(GX_VA_NBT, GX_DIRECT);
+        GX_SetVtxDesc(GX_VA_TEX0, GX_DIRECT);
+        if (mode == 1) {
+            GX_SetNumChans(2);
+            GX_SetNumTexGens(0);
+            for (int l = 0; l < 8; l++) {
+                GXLightObj lobj;
+                GX_InitLightPos(&lobj, (f32)(l * 10 - 35), 20.0f, 30.0f);
+                GX_InitLightDir(&lobj, 0.0f, -0.5f, -0.86f);
+                GX_InitLightColor(&lobj, { 0xFF, 0xE0, 0xC0, 0xFF });
+                GX_InitLightAttn(&lobj, 1.0f, 0.01f, 0.001f, 1.0f, 0.0f, 0.0f);
+                GX_LoadLightObj(&lobj, (1 << l));
+            }
+            GX_SetChanCtrl(GX_COLOR0A0, GX_TRUE, GX_SRC_REG, GX_SRC_REG, GX_LIGHT0|GX_LIGHT1|GX_LIGHT2|GX_LIGHT3, GX_DF_CLAMP, GX_AF_NONE);
+            GX_SetChanCtrl(GX_COLOR1A1, GX_TRUE, GX_SRC_REG, GX_SRC_REG, GX_LIGHT4|GX_LIGHT5|GX_LIGHT6|GX_LIGHT7, GX_DF_CLAMP, GX_AF_SPEC);
+        } else {
+            GX_SetNumChans(1);
+            GX_SetNumTexGens(8);
+            GX_SetChanCtrl(GX_COLOR0A0, GX_FALSE, GX_SRC_REG, GX_SRC_REG, GX_LIGHTNULL, GX_DF_NONE, GX_AF_NONE);
+            for (u8 tg = 0; tg < 6; tg++) GX_SetTexCoordGen(GX_TEXCOORD0 + tg, GX_TG_MTX3x4, GX_TG_NRM, GX_TEXMTX0 + (tg * 3));
+            GX_SetTexCoordGen(GX_TEXCOORD6, GX_TG_BUMP0, GX_TG_TEXCOORD0, GX_IDENTITY);
+            GX_SetTexCoordGen(GX_TEXCOORD7, GX_TG_BUMP1, GX_TG_TEXCOORD0, GX_IDENTITY);
+        }
+    }
+
+    GX_DrawDone(); u64 t0 = gettime();
+    for (int b = 0; b < TNL_BATCHES; b++) {
+        if (mode == 0) GX_CallDispList(raw_tnl_dl, raw_tnl_dl_sz);
+        else GX_CallDispList(tnl_dl, tnl_dl_sz);
+    }
+    GX_DrawDone(); u64 t1 = gettime();
+
+    GX_SetColorUpdate(GX_TRUE);
+    GX_ClearVtxDesc();
+    GX_SetVtxDesc(GX_VA_POS, GX_DIRECT);
+    GX_SetVtxDesc(GX_VA_TEX0, GX_DIRECT);
+    GX_SetPixelFmt(GX_PF_RGB8_Z24, GX_ZC_LINEAR);
+
+    double sec = (double)ticks_to_nanosecs(t1 - t0) * 1e-9;
+    double verts = (double)VTX_PER_BATCH * TNL_BATCHES;
+    if (mode == 0) {
+        double polys = (double)(VTX_PER_BATCH - 2) * TNL_BATCHES;
+        return { "5. XF Raw Strip Peak", sec * 1000.0, (polys / sec) / 1e6, "MPoly/s", (verts * 24.0 / sec) / 1e9, "GFLOPS" };
+    } else if (mode == 1) {
+        double r6_gf = (verts * 254.0 / sec) / 1e9;
+        return { "6. XF Skin + 8 HW Lights", sec * 1000.0, (verts / sec) / 1e6, "MV/s", r6_gf < 1.0 ? r6_gf * 1000.0 : r6_gf, r6_gf < 1.0 ? "MFLOPS" : "GFLOPS" };
+    }
+    return { "7. XF Skin+NBT+8 TexGens", sec * 1000.0, (verts / sec) / 1e6, "MV/s", (verts * 246.0 / sec) / 1e9, "GFLOPS" };
+}
+
 // Full XF Engine: PNMTXIDX Skinning + NBT Bump + NRM Reflection TexGens + Split Diffuse/Spec 8-Light
 static BenchResult benchFullXFEngine() {
     GX_SetPixelFmt(GX_PF_RGB565_Z16, GX_ZC_LINEAR);
@@ -158,7 +247,7 @@ static BenchResult benchFullXFEngine() {
     double sec = (double)ticks_to_nanosecs(t1 - t0) * 1e-9;
     double verts = (double)VTX_PER_BATCH * TNL_BATCHES;
     // Pos(24) + NBT(54) + 6x NRM MTX3x4(144) + 2x Bump(24) + 4 Diffuse(64) + 4 Specular(112) = 422 FLOPs/vtx
-    return { "5. XF Skin+NBT+8Lgt", sec * 1000.0, (verts / sec) / 1e6, "MV/s", (verts * 422.0 / sec) / 1e9, "GFLOPS" };
+    return { "8. XF All Combined (T&L)", sec * 1000.0, (verts / sec) / 1e6, "MV/s", (verts * 422.0 / sec) / 1e9, "GFLOPS" };
 }
 
 static BenchResult benchBroadwayInt() {
@@ -175,7 +264,7 @@ static BenchResult benchBroadwayInt() {
     );
     u64 t1 = gettime();
     double sec = (double)ticks_to_nanosecs(t1 - t0) * 1e-9;
-    return { "7. Broadway Dual-INT (IU1+2)", sec * 1000.0, 0.0, "N/A ", (65536.0 * 16.0 / sec) / 1e9, "GIOPS" };
+    return { "10. Broadway Dual-INT (IU1+2)", sec * 1000.0, 0.0, "N/A ", (65536.0 * 16.0 / sec) / 1e9, "GIOPS" };
 }
 
 static BenchResult benchBroadwayPeakPS() {
@@ -190,7 +279,7 @@ static BenchResult benchBroadwayPeakPS() {
     );
     u64 t1 = gettime();
     double sec = (double)ticks_to_nanosecs(t1 - t0) * 1e-9;
-    return { "6. Broadway PS FMA Peak", sec * 1000.0, 0.0, "N/A ", (16384.0 * 16.0 * 4.0 / sec) / 1e9, "GFLOPS" };
+    return { "9. Broadway PS FMA Peak", sec * 1000.0, 0.0, "N/A ", (16384.0 * 16.0 * 4.0 / sec) / 1e9, "GFLOPS" };
 }
 
 // 8. Peak 1-Stage Fillrate Ceiling (972 MP/s @ 243 MHz)
@@ -213,7 +302,7 @@ static BenchResult benchRawFillrate() {
 
     double sec = (double)ticks_to_nanosecs(t1 - t0) * 1e-9;
     double px = (double)PIXELS_PER_PASS * BATCH_PASSES * 8.0;
-    double r8_mp = (px / sec) / 1e6; return { "8. Raw 1-Stage Fillrate", sec * 1000.0, r8_mp, "MPix/s", r8_mp >= 1000.0 ? r8_mp / 1000.0 : r8_mp, r8_mp >= 1000.0 ? "GPix/s" : "MPix/s" };
+    double r8_mp = (px / sec) / 1e6; return { "11. Raw 1-Stage Fillrate", sec * 1000.0, r8_mp, "MPix/s", r8_mp >= 1000.0 ? r8_mp / 1000.0 : r8_mp, r8_mp >= 1000.0 ? "GPix/s" : "MPix/s" };
 }
 
 // 9. Indirect Texture Engine (4x IndStages + 16-Stage TEV)
@@ -247,7 +336,7 @@ static BenchResult benchIndirectWarp() {
 
     double sec = (double)ticks_to_nanosecs(t1 - t0) * 1e-9;
     double px = (double)PIXELS_PER_PASS * BATCH_PASSES;
-    return { "9. TEV + 4x IndTex Warp", sec * 1000.0, (px / sec) / 1e6, "MPix/s", (px * 112.0 / sec) / 1e9, "GOPS" };
+    return { "12. TEV + 4x IndTex Warp", sec * 1000.0, (px / sec) / 1e6, "MPix/s", (px * 112.0 / sec) / 1e9, "GOPS" };
 }
 
 // 10. EFB -> MEM2 Copy DMA Bandwidth
@@ -266,7 +355,7 @@ static BenchResult benchEfbCopyBandwidth() {
 
     double sec = (double)ticks_to_nanosecs(t1 - t0) * 1e-9;
     double bytes = (double)copy_sz * 64.0;
-    return { "10. EFB->MEM2 Copy DMA", sec * 1000.0, (bytes / sec) / (1024.0 * 1024.0), "MiB/s", (bytes / sec) / 1e9, "GB/s" };
+    return { "13. EFB->MEM2 Copy DMA", sec * 1000.0, (bytes / sec) / (1024.0 * 1024.0), "MiB/s", (bytes / sec) / 1e9, "GB/s" };
 }
 
 static void updateProgress(int step, int total, const char* label) {
@@ -318,7 +407,7 @@ static BenchResult benchNonRawGPixels() {
     double sec = (double)ticks_to_nanosecs(t1 - t0) * 1e-9;
     double px = (double)PIXELS_PER_PASS * BATCH_PASSES * 4.0;
     double r12_eff = (px * 4.0 / sec) / 1e9;
-    return { "12. Non-Raw Shaded MPix", sec * 1000.0, (px / sec) / 1e6, "MPix/s", r12_eff < 1.0 ? r12_eff * 1000.0 : r12_eff, r12_eff < 1.0 ? "MPix/s" : "GPix/s" };
+    return { "15. Non-Raw Shaded MPix", sec * 1000.0, (px / sec) / 1e6, "MPix/s", r12_eff < 1.0 ? r12_eff * 1000.0 : r12_eff, r12_eff < 1.0 ? "MPix/s" : "GPix/s" };
 }
 
 // 13. Full Dual-ALU Saturation (16-Stage Color ALU + Alpha ALU Parallel VLIW)
@@ -348,7 +437,7 @@ static BenchResult benchFullAluSaturation() {
 
     double sec = (double)ticks_to_nanosecs(t1 - t0) * 1e-9;
     double px = (double)PIXELS_PER_PASS * BATCH_PASSES;
-    return { "13. Full Dual-ALU Saturate", sec * 1000.0, (px / sec) / 1e6, "MPix/s", (px * 16.0 * 128.0 / sec) / 1e9, "GOPS" };
+    return { "16. Full Dual-ALU Saturate", sec * 1000.0, (px / sec) / 1e6, "MPix/s", (px * 16.0 * 128.0 / sec) / 1e9, "GOPS" };
 }
 
 int main() {
@@ -385,43 +474,49 @@ int main() {
     buildDisplayLists();
     GX_ClearVtxDesc(); GX_SetVtxDesc(GX_VA_POS, GX_DIRECT); GX_SetVtxDesc(GX_VA_TEX0, GX_DIRECT);
 
-    BenchResult r[13];
-    updateProgress(0, 13, "Running 1. TEV Pure ALU (32/st)...");
+    BenchResult r[16];
+    updateProgress(0, 16, "Running 1. TEV Pure ALU (32/st)...");
     r[0] = runTevProbe("1. TEV Pure ALU (32/st)",   false, false, 32.0);
-    updateProgress(1, 13, "Running 2. TEV Full Pipe (64/st)...");
+    updateProgress(1, 16, "Running 2. TEV Full Pipe (64/st)...");
     r[1] = runTevProbe("2. TEV Full Pipe (64/st)",  false, false, 64.0);
-    updateProgress(2, 13, "Running 3. Dual-Tex TMEM (2x IA8)...");
+    updateProgress(2, 16, "Running 3. Dual-Tex TMEM (2x IA8)...");
     r[2] = runTevProbe("3. Dual-Tex TMEM (2x IA8)", true,  false, 64.0);
-    updateProgress(3, 13, "Running 4. EFB Alpha-Blend RMW...");
+    updateProgress(3, 16, "Running 4. EFB Alpha-Blend RMW...");
     r[3] = runTevProbe("4. EFB Alpha-Blend RMW",    false, true,  64.0);
-    updateProgress(4, 13, "Running 5. XF T&L Engine...");
-    r[4] = benchFullXFEngine();
-    updateProgress(5, 13, "Running 6. Broadway Paired Singles...");
-    r[5] = benchBroadwayPeakPS();
-    updateProgress(6, 13, "Running 7. Broadway Integer ALU...");
-    r[6] = benchBroadwayInt();
-    updateProgress(7, 13, "Running 8. Raw 1-Stage Fillrate...");
-    r[7] = benchRawFillrate();
-    updateProgress(8, 13, "Running 9. TEV + 4x IndTex Warp...");
-    r[8] = benchIndirectWarp();
-    updateProgress(9, 13, "Running 10. EFB->MEM2 Copy DMA...");
-    r[9] = benchEfbCopyBandwidth();
-    updateProgress(10, 13, "Running 11. 16-Stage Fillrate...");
-    r[10] = runTevProbe("11. 16-Stage Fillrate",     false, false, 1.0);
-    if (r[10].gops < 1.0) { r[10].gops *= 1000.0; r[10].unit = "MPix/s"; } else { r[10].unit = "GPix/s"; }
-    updateProgress(11, 13, "Running 12. Non-Raw Shaded MPix...");
-    r[11] = benchNonRawGPixels();
-    updateProgress(12, 13, "Running 13. Full Dual-ALU Saturate...");
-    r[12] = benchFullAluSaturation();
-    updateProgress(13, 13, "Done! Rendering results...");
+    updateProgress(4, 16, "Running 5. XF Raw Strip Peak...");
+    r[4] = benchXfStage(0);
+    updateProgress(5, 16, "Running 6. XF Skin + 8 HW Lights...");
+    r[5] = benchXfStage(1);
+    updateProgress(6, 16, "Running 7. XF Skin+NBT+8 TexGens...");
+    r[6] = benchXfStage(2);
+    updateProgress(7, 16, "Running 8. XF All Combined (T&L)...");
+    r[7] = benchFullXFEngine();
+    updateProgress(8, 16, "Running 9. Broadway Paired Singles...");
+    r[8] = benchBroadwayPeakPS();
+    updateProgress(9, 16, "Running 10. Broadway Integer ALU...");
+    r[9] = benchBroadwayInt();
+    updateProgress(10, 16, "Running 11. Raw 1-Stage Fillrate...");
+    r[10] = benchRawFillrate();
+    updateProgress(11, 16, "Running 12. TEV + 4x IndTex Warp...");
+    r[11] = benchIndirectWarp();
+    updateProgress(12, 16, "Running 13. EFB->MEM2 Copy DMA...");
+    r[12] = benchEfbCopyBandwidth();
+    updateProgress(13, 16, "Running 14. 16-Stage Fillrate...");
+    r[13] = runTevProbe("14. 16-Stage Fillrate",     false, false, 1.0);
+    if (r[13].gops < 1.0) { r[13].gops *= 1000.0; r[13].unit = "MPix/s"; } else { r[13].unit = "GPix/s"; }
+    updateProgress(14, 16, "Running 15. Non-Raw Shaded MPix...");
+    r[14] = benchNonRawGPixels();
+    updateProgress(15, 16, "Running 16. Full Dual-ALU Saturate...");
+    r[15] = benchFullAluSaturation();
+    updateProgress(16, 16, "Done! Rendering results...");
     printf("\x1b[2J\x1b[1;1H");
 
     VIDEO_SetNextFramebuffer(xfb); VIDEO_Flush(); VIDEO_WaitVSync();
     printf("\x1b[2;2H=== WII FULL SILICON SUITE (TEV + XF T&L + BROADWAY) ===");
-    for (int i = 0; i < 13; i++) {
-        printf("\x1b[%d;2H%-26s | %7.2f ms | %5.1f %s | %6.2f %s", 4 + i, r[i].name, r[i].ms, r[i].rate, r[i].r_unit, r[i].gops, r[i].unit);
+    for (int i = 0; i < 16; i++) {
+        printf("\x1b[%d;2H%-26s | %7.2f ms | %5.1f %s | %6.2f %s", 3 + i, r[i].name, r[i].ms, r[i].rate, r[i].r_unit, r[i].gops, r[i].unit);
     }
-    printf("\x1b[19;2HPress HOME or START to exit.");
+    printf("\x1b[20;2HPress HOME or START to exit.");
     while (1) {
         WPAD_ScanPads(); PAD_ScanPads();
         if ((WPAD_ButtonsDown(0) & WPAD_BUTTON_HOME) || (PAD_ButtonsDown(0) & PAD_BUTTON_START)) exit(0);
