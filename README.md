@@ -60,6 +60,6 @@ Bare-metal benchmark suite and silicon operation profiler for **Nintendo Wii** (
 ## Build & Run
 
 ```sh
-make -j\$(nproc)
+make -j$(nproc)
 wiiload tev_gops_bench.dol
 ```
